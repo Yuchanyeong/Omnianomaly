@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 import time
-
+import matplotlib.pyplot as plt
+import os
 import numpy as np
 import six
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
 from tfsnippet.scaffold import TrainLoop
 from tfsnippet.shortcuts import VarScopeObject
 from tfsnippet.utils import (reopen_variable_scope,
@@ -170,6 +171,12 @@ class Trainer(VarScopeObject):
                 list(six.itervalues(get_variables_as_dict(scope=self.variable_scope,
                                                           collection=tf.GraphKeys.GLOBAL_VARIABLES)))
             )
+        
+        # Loss 기록을 위한 리스트 초기화
+        self.train_losses = []
+        self.train_steps = []
+        self.valid_losses = []
+        self.valid_steps = []
 
     @property
     def model(self):
@@ -250,6 +257,10 @@ class Trainer(VarScopeObject):
                     loop.collect_metrics({'loss': loss})
                     train_batch_time.append(time.time() - start_batch_time)
 
+                    # Training loss와 Step 기록
+                    self.train_losses.append(loss)
+                    self.train_steps.append(loop.step)
+
                     if step % self._valid_step_freq == 0:
                         train_duration = time.time() - start_time
                         loop.collect_metrics({'train_time': train_duration})
@@ -270,6 +281,27 @@ class Trainer(VarScopeObject):
                                 valid_batch_time.append(time.time() - start_batch_time)
                                 mc.collect(loss, weight=len(b_v_x))
 
+                        # Validation loss와 Step 기록 (평균값 사용)
+                        try:
+                            # tfsnippet StatisticsCollector의 평균값 가져오기
+                            if hasattr(mc, 'mean'):
+                                valid_loss_avg = mc.mean
+                            elif hasattr(mc, 'average'):
+                                valid_loss_avg = mc.average
+                            elif hasattr(mc, 'get_average'):
+                                valid_loss_avg = mc.get_average()
+                            else:
+                                # 마지막 배치의 loss 사용 (fallback)
+                                valid_loss_avg = loss
+                            
+                            self.valid_losses.append(valid_loss_avg)
+                            self.valid_steps.append(loop.step)
+                        except Exception as e:
+                            print(f"Warning: Failed to record validation loss: {e}")
+                            # 마지막 배치의 loss로 fallback
+                            self.valid_losses.append(loss)
+                            self.valid_steps.append(loop.step)
+
                         # print the logs of recent steps
                         loop.print_logs()
                         start_time = time.time()
@@ -282,7 +314,143 @@ class Trainer(VarScopeObject):
                                  with_tag=True)
 
             return {
-                'best_valid_loss': float(loop.best_valid_metric),
-                'train_time': np.mean(train_batch_time),
-                'valid_time': np.mean(valid_batch_time),
+                'best_valid_loss': float(loop.best_valid_metric) if loop.best_valid_metric is not None else None,
+                'train_time': np.mean(train_batch_time) if train_batch_time else 0.0,
+                'valid_time': np.mean(valid_batch_time) if valid_batch_time else 0.0,
             }
+
+    def plot_loss_curve(self, dataset_name, save_path='result/loss_curve.png'):
+        """
+        Plot and save the training and validation loss curves.
+        
+        Args:
+            dataset_name (str): Name of the dataset (e.g., 'SMAP', 'MSL', 'SMD')
+            save_path (str): Path where the loss curve image will be saved
+        """
+        
+        print(f"=== Loss Curve Debug Info ===")
+        print(f"Train losses count: {len(self.train_losses)}")
+        print(f"Valid losses count: {len(self.valid_losses)}")
+        print(f"Dataset: {dataset_name}")
+        print(f"Save path: {save_path}")
+        
+        # 상세 디버그 정보
+        if len(self.train_losses) > 0:
+            print(f"Train loss 범위: {min(self.train_losses):.4f} ~ {max(self.train_losses):.4f}")
+            print(f"Train steps 범위: {min(self.train_steps)} ~ {max(self.train_steps)}")
+        
+        if len(self.valid_losses) > 0:
+            print(f"Valid loss 범위: {min(self.valid_losses):.4f} ~ {max(self.valid_losses):.4f}")
+            print(f"Valid steps 범위: {min(self.valid_steps)} ~ {max(self.valid_steps)}")
+        else:
+            print("⚠️ Validation losses가 기록되지 않았습니다!")
+        
+        if len(self.train_losses) == 0:
+            print("❌ No training losses recorded!")
+            return
+            
+        # 결과 디렉토리 생성
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        
+        # 그래프 설정
+        plt.figure(figsize=(12, 8))
+        
+        # Training loss 플롯
+        if len(self.train_losses) > 0:
+            plt.plot(self.train_steps, self.train_losses, 
+                    label=f'{dataset_name} - Training Loss', 
+                    color='blue', linewidth=2, alpha=0.8)
+        
+        # Validation loss 플롯 
+        if len(self.valid_losses) > 0:
+            plt.plot(self.valid_steps, self.valid_losses, 
+                    label=f'{dataset_name} - Validation Loss', 
+                    color='red', linewidth=2, alpha=0.8, marker='o', markersize=4)
+            print(f"✅ Validation loss가 플롯에 추가되었습니다.")
+        else:
+            print(f"❌ Validation loss 데이터가 없어 플롯에 추가되지 않았습니다.")
+        
+        plt.title(f'Training Loss Curve - {dataset_name}', fontsize=16, fontweight='bold')
+        plt.xlabel('Steps', fontsize=12)
+        plt.ylabel('Loss', fontsize=12)  # "Training Loss" -> "Loss"로 변경
+        plt.legend(fontsize=12)
+        plt.grid(True, alpha=0.3)
+        
+        # Y축 범위 스마트 조정 (극값 제거)
+        all_losses = self.train_losses + self.valid_losses
+        if all_losses:
+            # 극값 제거를 위한 백분위수 사용
+            losses_sorted = sorted(all_losses)
+            # 상위 5%, 하위 5% 제거하고 범위 설정
+            n = len(losses_sorted)
+            lower_idx = max(0, int(n * 0.05))
+            upper_idx = min(n-1, int(n * 0.95))
+            
+            if upper_idx > lower_idx:
+                y_min = losses_sorted[lower_idx]
+                y_max = losses_sorted[upper_idx]
+                y_margin = abs(y_max - y_min) * 0.1 if y_max != y_min else 1.0
+                plt.ylim(y_min - y_margin, y_max + y_margin)
+                print(f"Y축 범위 (극값 제거 후): {y_min - y_margin:.4f} ~ {y_max + y_margin:.4f}")
+            else:
+                # Fallback: 전체 범위 사용
+                y_min, y_max = min(all_losses), max(all_losses)
+                y_margin = abs(y_max - y_min) * 0.1 if y_max != y_min else 1.0
+                plt.ylim(y_min - y_margin, y_max + y_margin)
+                print(f"Y축 범위 (전체): {y_min - y_margin:.4f} ~ {y_max + y_margin:.4f}")
+        
+        # 통계 정보 출력
+        if len(self.train_losses) > 0:
+            print(f"📊 Training Loss Statistics:")
+            print(f"   Initial: {self.train_losses[0]:.4f}")
+            print(f"   Final: {self.train_losses[-1]:.4f}")
+            print(f"   Min: {min(self.train_losses):.4f}")
+            print(f"   Max: {max(self.train_losses):.4f}")
+        
+        if len(self.valid_losses) > 0:
+            print(f"📊 Validation Loss Statistics:")
+            print(f"   Initial: {self.valid_losses[0]:.4f}")
+            print(f"   Final: {self.valid_losses[-1]:.4f}")
+            print(f"   Min: {min(self.valid_losses):.4f}")
+            print(f"   Max: {max(self.valid_losses):.4f}")
+        
+        # 이미지 저장
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        
+        # 음수 loss만 별도 플롯 생성 (더 자세한 분석용)
+        negative_losses = [loss for loss in self.train_losses if loss < 0]
+        negative_valid_losses = [loss for loss in self.valid_losses if loss < 0]
+        
+        if negative_losses or negative_valid_losses:
+            plt.figure(figsize=(12, 8))
+            
+            # 음수 Training loss만 플롯
+            if negative_losses:
+                negative_steps = [self.train_steps[i] for i, loss in enumerate(self.train_losses) if loss < 0]
+                plt.plot(negative_steps, negative_losses, 
+                        label=f'{dataset_name} - Training Loss (Negative)', 
+                        color='blue', linewidth=2, alpha=0.8)
+            
+            # 음수 Validation loss만 플롯
+            if negative_valid_losses:
+                negative_valid_steps = [self.valid_steps[i] for i, loss in enumerate(self.valid_losses) if loss < 0]
+                plt.plot(negative_valid_steps, negative_valid_losses, 
+                        label=f'{dataset_name} - Validation Loss (Negative)', 
+                        color='red', linewidth=2, alpha=0.8, marker='o', markersize=4)
+            
+            plt.title(f'Training Loss Curve (Negative Range) - {dataset_name}', fontsize=16, fontweight='bold')
+            plt.xlabel('Steps', fontsize=12)
+            plt.ylabel('Loss', fontsize=12)
+            plt.legend(fontsize=12)
+            plt.grid(True, alpha=0.3)
+            
+            # 음수 전용 그래프 저장
+            negative_save_path = save_path.replace('.png', '_negative.png')
+            plt.tight_layout()
+            plt.savefig(negative_save_path, dpi=300, bbox_inches='tight')
+            plt.close()
+            print(f"✅ Negative loss curve saved to: {negative_save_path}")
+        
+        print(f"✅ Loss curve saved to: {save_path}")

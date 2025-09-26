@@ -9,7 +9,7 @@ from argparse import ArgumentParser
 from pprint import pformat, pprint
 
 import numpy as np
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
 from tfsnippet.examples.utils import MLResults, print_with_title
 from tfsnippet.scaffold import VariableSaver
 from tfsnippet.utils import get_variables_as_dict, register_config_arguments, Config
@@ -23,7 +23,7 @@ from omni_anomaly.utils import get_data_dim, get_data, save_z
 
 class ExpConfig(Config):
     # dataset configuration
-    dataset = "machine-1-1"
+    dataset = "machine-1-1"  # 'machine-1-1', 'machine-1-2', ..., 'machine-7-4', 'MSL', 'SMAP'
     x_dim = get_data_dim(dataset)
 
     # model architecture configuration
@@ -31,19 +31,19 @@ class ExpConfig(Config):
     use_connected_z_p = True
 
     # model parameters
-    z_dim = 3
+    z_dim = 3 # 잠재변수 차원 
     rnn_cell = 'GRU'  # 'GRU', 'LSTM' or 'Basic'
     rnn_num_hidden = 500
-    window_length = 100
+    window_length = 100 # 윈도우 길이 
     dense_dim = 500
     posterior_flow_type = 'nf'  # 'nf' or None
     nf_layers = 20  # for nf
-    max_epoch = 10
+    max_epoch = 10  # 최대 에포크 (더 많은 validation을 위해 증가)
     train_start = 0
     max_train_size = None  # `None` means full train set
-    batch_size = 50
+    batch_size = 50 # 배치 크기
     l2_reg = 0.0001
-    initial_lr = 0.001
+    initial_lr = 0.001 # 초기 학습률
     lr_anneal_factor = 0.5
     lr_anneal_epoch_freq = 40
     lr_anneal_step_freq = None
@@ -61,7 +61,7 @@ class ExpConfig(Config):
     bf_search_max = 400.
     bf_search_step_size = 1.
 
-    valid_step_freq = 100
+    valid_step_freq = 100  # 100 step마다 validation 실행
     gradient_clip_norm = 10.
 
     early_stop = True  # whether to apply early stop method
@@ -73,7 +73,7 @@ class ExpConfig(Config):
     # SMD group 1: 0.0050
     # SMD group 2: 0.0075
     # SMD group 3: 0.0001
-    level = 0.01
+    level = 0.0050
 
     # outputs config
     save_z = False  # whether to save sampled z in hidden space
@@ -98,7 +98,7 @@ def main():
 
     # construct the model under `variable_scope` named 'model'
     with tf.variable_scope('model') as model_vs:
-        model = OmniAnomaly(config=config, name="model")
+        model = OmniAnomaly(config=config, name="model") # 모델 로드
 
         # construct the trainer
         trainer = Trainer(model=model,
@@ -124,13 +124,24 @@ def main():
                 saver.restore()
 
             if config.max_epoch > 0:
-                # train the model
+                # train the model 모델 학습하기
                 train_start = time.time()
-                best_valid_metrics = trainer.fit(x_train)
+                best_valid_metrics = trainer.fit(x_train) 
                 train_time = (time.time() - train_start) / config.max_epoch
                 best_valid_metrics.update({
                     'train_time': train_time
                 })
+                
+                # 학습 완료 후 Loss 그래프 생성 
+                # config 파일에서 dataset으로 지정된 이름으로 dataset_name 지정
+                # [SMD,MSL,SMAP]
+                dataset_name = "SMD" if "machine" in config.dataset else config.dataset.upper()
+                
+                trainer.plot_loss_curve(
+                    dataset_name=dataset_name,
+                    save_path=f'{config.result_dir}/loss_curve_{config.dataset}.png'
+                )
+                
             else:
                 best_valid_metrics = {}
 
